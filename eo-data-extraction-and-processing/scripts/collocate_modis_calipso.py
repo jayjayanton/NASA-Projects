@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from operator import itemgetter
 from pathlib import Path
 
 
@@ -79,27 +81,36 @@ def main() -> int:
         "CALIPSO CSV",
     )
 
-    by_date: dict[str, list[dict[str, str]]] = defaultdict(list)
-    for row in modis:
-        by_date[row["year_doy"]].append(row)
+    # Preserve source order for equally distant pixels, even across overpasses.
+    profile_dates = {profile["year_doy"] for profile in calipso}
+    by_date = defaultdict(list)
+    for position, row in enumerate(modis):
+        date = row["year_doy"]
+        if date in profile_dates:
+            by_date[date].append((time_seconds(row["time_utc"]), position, row))
+    time_key = itemgetter(0)
+    for observations in by_date.values():
+        observations.sort(key=time_key)
 
     matches: list[dict[str, str]] = []
+    window_seconds = args.max_time_hours * 3600
     for profile in calipso:
         best = None
-        best_distance = float("inf")
+        best_key = (float("inf"), float("inf"))
         profile_time = time_seconds(profile["time_utc"])
-        for observation in by_date.get(profile["year_doy"], []):
-            time_delta_hours = abs(time_seconds(observation["time_utc"]) - profile_time) / 3600
-            if time_delta_hours > args.max_time_hours:
-                continue
+        observations = by_date.get(profile["year_doy"], [])
+        first = bisect_left(observations, profile_time - window_seconds, key=time_key)
+        last = bisect_right(observations, profile_time + window_seconds, key=time_key)
+        for index in range(first, last):
+            observation_time, position, observation = observations[index]
             distance = haversine_km(
                 float(profile["latitude"]), float(profile["longitude"]),
                 float(observation["latitude"]), float(observation["longitude"]),
             )
-            if distance <= args.max_distance_km and distance < best_distance:
+            if distance <= args.max_distance_km and (distance, position) < best_key:
                 best = observation
-                best_distance = distance
-                best_time_delta = time_delta_hours
+                best_key = (distance, position)
+                best_time_delta = abs(observation_time - profile_time) / 3600
         if best is not None:
             matches.append({
                 "year_doy": profile["year_doy"],
@@ -113,7 +124,7 @@ def main() -> int:
                 "modis_latitude": best["latitude"],
                 "modis_longitude": best["longitude"],
                 "modis_aod": best["aod"],
-                "distance_km": f"{best_distance:.3f}",
+                "distance_km": f"{best_key[0]:.3f}",
                 "time_difference_hours": f"{best_time_delta:.3f}",
                 "modis_source_file": best.get("source_file", ""),
                 "calipso_source_file": profile.get("source_file", ""),
